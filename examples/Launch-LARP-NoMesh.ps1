@@ -44,34 +44,35 @@ if (-not $Prompts -and $env:LARP_PROMPTS) { $Prompts = $env:LARP_PROMPTS }
 if (-not $Resolution -and $env:LARP_RESOLUTION) { $Resolution = $env:LARP_RESOLUTION }
 if (-not $DisplayMode -and $env:LARP_DISPLAY_MODE) { $DisplayMode = $env:LARP_DISPLAY_MODE }
 
-if (-not (Test-Path $LarpExe)) {
+if (-not (Test-Path -LiteralPath $LarpExe -PathType Leaf)) {
     Write-Host "[ERROR] vodka.exe not found at: $LarpExe" -ForegroundColor Red
     Write-Host "Make sure you extracted the ENTIRE release zip and kept Play-LARP-NoMesh.cmd beside vodka.exe." -ForegroundColor Yellow
     exit 1
 }
 
-$larpDir = Split-Path -Parent (Resolve-Path $LarpExe)
+$LarpExe = (Resolve-Path -LiteralPath $LarpExe).ProviderPath
+$larpDir = Split-Path -Parent $LarpExe
 $configPath = Join-Path $larpDir 'vodka-nomesh-config.json'
 
 function Resolve-GameExecutable([string]$rawInput) {
     $cleaned = $rawInput.Trim().Trim('"').Trim("'")
     if (-not $cleaned) { return $null }
-    if (Test-Path $cleaned -PathType Container) {
+    if (Test-Path -LiteralPath $cleaned -PathType Container) {
         $candidate = Join-Path $cleaned 'game_scarlett_master.exe'
-        if (Test-Path $candidate -PathType Leaf) { return (Resolve-Path $candidate).Path }
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return (Resolve-Path -LiteralPath $candidate).ProviderPath }
         return $null
     }
-    if (Test-Path $cleaned -PathType Leaf) {
-        return (Resolve-Path $cleaned).Path
+    if (Test-Path -LiteralPath $cleaned -PathType Leaf) {
+        return (Resolve-Path -LiteralPath $cleaned).ProviderPath
     }
     return $null
 }
 
 # Load saved config if present
 $saved = $null
-if ((-not $Reconfigure) -and (Test-Path $configPath)) {
+if ((-not $Reconfigure) -and (Test-Path -LiteralPath $configPath -PathType Leaf)) {
     try {
-        $saved = Get-Content $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $saved = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
     } catch {
         $saved = $null
     }
@@ -80,7 +81,11 @@ if ((-not $Reconfigure) -and (Test-Path $configPath)) {
 # Interactive first-run setup when -GameExe was not passed and no valid config exists
 $resolvedGame = if ($GameExe) { Resolve-GameExecutable $GameExe } elseif ($saved -and $saved.gameExe) { Resolve-GameExecutable $saved.gameExe } else { $null }
 
-if (-not $resolvedGame) {
+if ($GameExe -and -not $resolvedGame) {
+    throw "Game executable not found at the explicit path: $GameExe"
+}
+
+if (-not $resolvedGame -or $Reconfigure) {
     Write-Host "============================================================" -ForegroundColor Cyan
     Write-Host "  LARP No-Mesh Edition - First-Time Setup" -ForegroundColor Cyan
     Write-Host "============================================================" -ForegroundColor Cyan
@@ -123,15 +128,16 @@ if (-not $resolvedGame) {
         }
     }
 
-    if ($Reconfigure -and $StreamBudget -le 0) {
+    if ($Reconfigure -and -not $PSBoundParameters.ContainsKey('StreamBudget')) {
         Write-Host ""
-        Write-Host "Optional VRAM streaming budget (MB) — prevents infinite loading on 6 GB cards:" -ForegroundColor Yellow
-        Write-Host "  Enter 2400 for 6 GB GPUs (RX 5600 XT / GTX 1060 6 GB), or any custom MB (e.g. 4500), or press Enter for auto."
+        Write-Host "Optional streaming budget (MiB). Leave automatic for a baseline:" -ForegroundColor Yellow
+        Write-Host "  Press Enter for auto, or enter an explicit positive budget for a controlled comparison."
         $vChoice = (Read-Host "Stream budget MB [Enter = auto]").Trim()
-        if ($vChoice -match '^\d+$' -and [int]$vChoice -gt 0) {
-            $StreamBudget = [int]$vChoice
-        } elseif ($vChoice -eq 'y' -or $vChoice -eq 'yes') {
-            $StreamBudget = 2400
+        $parsedBudget = 0
+        if ([int]::TryParse($vChoice, [ref]$parsedBudget) -and $parsedBudget -gt 0) {
+            $StreamBudget = $parsedBudget
+        } elseif ($vChoice) {
+            Write-Warning "Invalid streaming budget; using automatic."
         }
     }
 
@@ -147,7 +153,7 @@ if (-not $resolvedGame) {
         prompts      = $Prompts
         console      = $Console
     }
-    $cfgObj | ConvertTo-Json | Set-Content -Path $configPath -Encoding UTF8
+    $cfgObj | ConvertTo-Json | Set-Content -LiteralPath $configPath -Encoding UTF8
     Write-Host ""
     Write-Host "Saved settings to: $configPath" -ForegroundColor Green
     Write-Host "(You can edit resolution/streamBudget anytime in that JSON file, or run with -Reconfigure.)" -ForegroundColor Gray
@@ -157,7 +163,17 @@ if (-not $resolvedGame) {
     if (-not $Prompts)    { $Prompts    = if ($saved -and $saved.prompts)    { [string]$saved.prompts }    else { 'auto' } }
     if (-not $DisplayMode -and $saved -and $saved.displayMode -in @('windowed', 'borderless')) { $DisplayMode = [string]$saved.displayMode }
     if (-not $Resolution -and $saved -and $saved.resolution) { $Resolution = [string]$saved.resolution }
-    if ($StreamBudget -le 0 -and $saved -and $saved.streamBudget) { $StreamBudget = [int]$saved.streamBudget }
+    if (-not $PSBoundParameters.ContainsKey('Console') -and $saved -and $saved.console -in @('series-s', 'series-x')) {
+        $Console = [string]$saved.console
+    }
+    if (-not $PSBoundParameters.ContainsKey('StreamBudget') -and $saved -and $saved.streamBudget) {
+        $parsedBudget = 0
+        if ([int]::TryParse([string]$saved.streamBudget, [ref]$parsedBudget) -and $parsedBudget -ge 0) {
+            $StreamBudget = $parsedBudget
+        } else {
+            Write-Warning "Invalid saved streaming budget; using automatic."
+        }
+    }
 }
 
 $gameDir = Split-Path -Parent $resolvedGame
@@ -166,7 +182,9 @@ $gameDir = Split-Path -Parent $resolvedGame
 $dataDir  = if ([string]::IsNullOrWhiteSpace($env:LARP_DATA_DIR)) { Join-Path $larpDir 'data' } else { $env:LARP_DATA_DIR }
 $cacheDir = if ([string]::IsNullOrWhiteSpace($env:LARP_CACHE_DIR)) { Join-Path $larpDir 'cache' } else { $env:LARP_CACHE_DIR }
 $logsDir  = Join-Path $larpDir 'logs'
-New-Item -ItemType Directory -Force -Path $dataDir, $cacheDir, $logsDir | Out-Null
+foreach ($dir in @($dataDir, $cacheDir, $logsDir)) {
+    [System.IO.Directory]::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($dir)) | Out-Null
+}
 
 $env:LARP_HOME = $larpDir
 $env:LARP_DATA_DIR = $dataDir
@@ -175,10 +193,10 @@ $env:LARP_GAME_DIR = $gameDir
 
 # Auto-wire bundled runtime folders if present beside vodka.exe
 $shaderReplace = Join-Path $larpDir 'shader-replace'
-if ((Test-Path $shaderReplace) -and [string]::IsNullOrWhiteSpace($env:LARP_SHADER_REPLACE)) { $env:LARP_SHADER_REPLACE = $shaderReplace }
+if ((Test-Path -LiteralPath $shaderReplace -PathType Container) -and [string]::IsNullOrWhiteSpace($env:LARP_SHADER_REPLACE)) { $env:LARP_SHADER_REPLACE = $shaderReplace }
 
 $fsrDir = Join-Path $larpDir 'fsr'
-if ((Test-Path $fsrDir) -and [string]::IsNullOrWhiteSpace($env:LARP_FSR_PATH)) { $env:LARP_FSR_PATH = $fsrDir }
+if ((Test-Path -LiteralPath $fsrDir -PathType Container) -and [string]::IsNullOrWhiteSpace($env:LARP_FSR_PATH)) { $env:LARP_FSR_PATH = $fsrDir }
 
 
 if ($Adapter) { $env:LARP_ADAPTER = $Adapter }
@@ -210,12 +228,12 @@ if ($CardBudget -gt 0) {
 }
 $argList += $resolvedGame
 
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$stamp = '{0}-{1}' -f (Get-Date -Format 'yyyyMMdd-HHmmss-fff'), $PID
 $logPrefix = if ($DebugDred) { 'dred' } else { 'larp' }
 $logFile = Join-Path $logsDir "$logPrefix-$stamp.log"
 
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  Launching Vodka No-Mesh 0.8.6" -ForegroundColor Cyan
+Write-Host "  Launching Vodka No-Mesh" -ForegroundColor Cyan
 Write-Host "  Game    : $resolvedGame"
 Write-Host "  Saves   : $dataDir"
 Write-Host "  Cache   : $cacheDir"
@@ -229,7 +247,7 @@ Write-Host "============================================================" -Foreg
 # Always record stderr/stdout to logs\ so crashes never leave an empty logs folder (#13)
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
-& $LarpExe @argList 2>&1 | Tee-Object -FilePath $logFile
+& $LarpExe @argList 2>&1 | Tee-Object -LiteralPath $logFile
 $exitCode = $LASTEXITCODE
 $ErrorActionPreference = $prevEap
 

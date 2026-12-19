@@ -29,8 +29,13 @@ FIELDS = {
 
 
 def decode(data):
-    if data.startswith((b"\xff\xfe", b"\xfe\xff")) or b"\x00" in data[:64]:
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
         return data.decode("utf-16", errors="replace")
+    # ASCII timestamps dominate the start of typical UTF-16 logs without BOM.
+    prefix = data[:64]
+    even, odd = prefix[::2].count(0), prefix[1::2].count(0)
+    if max(even, odd) >= 2 and max(even, odd) > 2 * min(even, odd):
+        return data.decode("utf-16-be" if even > odd else "utf-16-le", errors="replace")
     return data.decode("utf-8-sig", errors="replace")
 
 
@@ -124,7 +129,7 @@ def report(points, warmup=10, window=10):
     for key in ["fps", "gpu_wait_ms", *FIELDS]:
         a = [p[key] for p in first if key in p]
         b = [p[key] for p in last if key in p]
-        if len(a) < window // 2 or len(b) < window // 2:
+        if 2 * len(a) < window or 2 * len(b) < window:
             continue
         base, end = median(a), median(b)
         metrics[key] = {"early_median": base, "late_median": end, "delta": end - base}

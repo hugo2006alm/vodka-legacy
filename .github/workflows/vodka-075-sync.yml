@@ -2,7 +2,7 @@ name: Vodka 0.7.6 Legacy sync validation
 on:
   workflow_dispatch:
   push:
-    branches: [vodka-dev]
+    branches: [vodka-dev, fix/rdna1-stability]
     paths:
       - 'tools/prepare-vodka075.py'
       - 'tools/vodka075_candidate/**'
@@ -38,9 +38,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/prepare-vodka075.py --vodka vodka-base --out vodka-candidate --ledger candidate076.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tools/verify-vodka071-source.py --source vodka-candidate --ledger candidate076.json --expected-tree afb2758358de1e55bb12284484bfd3d0a811c8c9
+          python tools/verify-vodka071-source.py --source vodka-candidate --ledger candidate076.json --expected-tree 306db95e07349ccbb941af0dde3610584b6eac2f
       - name: Memory lifecycle and compact layout generator tests
         run: |
+          python tools/test-launcher-config-persistence.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/test-rdna1-reporting-regression.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/test-perf-compare.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/test-memory-lifecycle.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/test-build-compact-views.py
@@ -70,6 +76,10 @@ jobs:
           cargo test --locked -p larp-gpu --lib sun_tile_compute_guard
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib detile_gpu::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib mesh_emu::scratch_init::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib overlay::advisor::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib mesh_emu::record::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -164,14 +174,12 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally { Pop-Location }
           python tools/verify-vodka071-deployment.py --source vodka-candidate --deployment vodka-candidate/target/shader-replace
-      - name: Prepare candidate ZIP without publishing
+      - name: Stage fork runtime and its exact source (no game or vendor redistributables)
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
+          New-Item stage,dist -ItemType Directory | Out-Null
           $id = (Get-Content BUILD-ID.txt -Raw).Trim()
-          New-Item -ItemType Directory -Path stage,dist,original,baseline | Out-Null
           foreach ($f in @('vodka-candidate/target/release/vodka.exe','vodka-candidate/launcher/src-tauri/target/release/larp-launcher.exe')) {
             $bytes = [IO.File]::ReadAllBytes((Resolve-Path $f).Path)
             $ids = @([regex]::Matches([Text.Encoding]::GetEncoding(28591).GetString($bytes), 'VODKA-BUILD-ID:([0-9a-f]{12}-\d{14});') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
@@ -179,48 +187,17 @@ jobs:
           }
           Copy-Item vodka-candidate/target/release/vodka.exe stage/vodka.exe
           Copy-Item vodka-candidate/launcher/src-tauri/target/release/larp-launcher.exe stage/vodka-launcher.exe
-          Copy-Item vodka-candidate/target/shader-replace stage/ -Recurse
+          Copy-Item BUILD-ID.txt,docs/rdna1-candidate.md,vodka-candidate/LICENSE,THIRD-PARTY-NOTICES.md stage/
+          Copy-Item examples/Launch-LARP-NoMesh.ps1 stage/
           Copy-Item candidate076.json stage/SOURCE-LEDGER.json
-          Copy-Item BUILD-ID.txt stage/
-          Copy-Item examples/Launch-LARP-NoMesh.ps1,examples/Play-LARP-NoMesh.cmd,docs/v075-sync.md stage/
-          Copy-Item vodka-candidate/LICENSE,vodka-candidate/CHANGELOG.md stage/
-          New-Item -ItemType Directory -Path stage/scripts,stage/licenses | Out-Null
-          Copy-Item vodka-candidate/scripts/get-runtimes.ps1 stage/scripts/
-          Copy-Item vodka-candidate/crates/larp-gpu/d3d12ma/LICENSE.txt stage/licenses/D3D12MA-LICENSE.txt
-          Copy-Item vodka-candidate/crates/larp-gpu/d3d12ma/NOTICES.txt stage/licenses/D3D12MA-NOTICES.txt
-          Copy-Item vodka-candidate/crates/larp-ultrawide/CREDITS.txt stage/licenses/VI-Ultrawide-CREDITS.txt
-          gh release download v0.8.5 --repo "$env:GITHUB_REPOSITORY" --pattern 'vodka-nomesh-v0.8.5-win64.zip' --dir original
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $old = 'original/vodka-nomesh-v0.8.5-win64.zip'
-          if ((Get-FileHash $old -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'feb1838e7cfee38290de5e1275041f5b344b5c021eab37ef4cdbb9e532e68de0') { throw '0.8.5 redistributable baseline checksum mismatch' }
-          Expand-Archive $old -DestinationPath baseline
-          foreach ($name in @('D3D12','dlss','fsr','dittosr','mfg','streamline','xess')) {
-            if (Test-Path "baseline/$name") { Copy-Item "baseline/$name" stage/ -Recurse }
-          }
-          & ./vodka-candidate/scripts/get-runtimes.ps1 -Destination (Resolve-Path stage).Path
           $env:GITHUB_SHA | Set-Content -Encoding ascii stage/BUILD-COMMIT.txt
-          '0.8.8-vodka076-sync' | Set-Content -Encoding ascii stage/VERSION.txt
-          foreach ($f in @('vodka.exe','vodka-launcher.exe','BUILD-COMMIT.txt','BUILD-ID.txt','VERSION.txt','SOURCE-LEDGER.json','D3D12/D3D12Core.dll','shader-replace','xess/libxess.dll','xess/libxess_fg.dll','fsr/amd_fidelityfx_loader_dx12.dll','fsr/amd_fidelityfx_framegeneration_dx12.dll','SDL3.dll','dittosr')) {
-            if (-not (Test-Path "stage/$f")) { throw "Missing $f" }
-          }
-          python tools/verify-vodka071-deployment.py --source vodka-candidate --deployment stage/shader-replace --compiled vodka-candidate/target/shader-replace
+          Compress-Archive stage/* dist/vodka-legacy-rdna1-candidate-win64.zip -CompressionLevel Optimal
+          # Include exactly the original replayed source, not build outputs or installed SDKs.
+          python -c "import json,zipfile; from pathlib import Path; s=Path('vodka-candidate'); files=json.loads(Path('candidate076.json').read_text())['source_files_sha256']; z=zipfile.ZipFile('dist/corresponding-source.zip','w',zipfile.ZIP_DEFLATED); [z.write(s/p,p) for p in sorted(files)]; z.close()"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $zip = 'dist/vodka-nomesh-v0.8.8-v076-sync-win64.zip'
-          Compress-Archive -Path stage/* -DestinationPath $zip -CompressionLevel Optimal
-          Expand-Archive $zip -DestinationPath verify
-          $root = (Resolve-Path stage).Path
-          $files = @(Get-ChildItem stage -Recurse -File)
-          $unpacked = @(Get-ChildItem verify -Recurse -File)
-          if ($files.Count -ne $unpacked.Count) { throw 'ZIP file count mismatch' }
-          foreach ($f in $files) {
-            $relative = $f.FullName.Substring($root.Length + 1)
-            if (-not (Test-Path "verify/$relative" -PathType Leaf) -or (Get-FileHash $f.FullName).Hash -ne (Get-FileHash "verify/$relative").Hash) { throw "ZIP integrity mismatch: $relative" }
-          }
-          python tools/verify-vodka071-deployment.py --source vodka-candidate --deployment verify/shader-replace --compiled vodka-candidate/target/shader-replace
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "$((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant())  vodka-nomesh-v0.8.8-v076-sync-win64.zip" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          Get-ChildItem dist/*.zip | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $($_.Name)" } | Set-Content -Encoding ascii dist/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: vodka-nomesh-v0.8.8-v076-sync-win64
+          name: vodka-legacy-rdna1-candidate-win64
           path: dist/*
           if-no-files-found: error

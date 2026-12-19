@@ -49,6 +49,18 @@ def analyze(path, start=None, end=None, tail=None, window=None):
     if right - left < 2:
         raise ValueError("not enough frames in interval")
     before, after = rows[left], rows[right]
+    # Comparing only endpoints conceals resets when a counter later recovers.
+    counters = ("native_present_ok_total", "generated_present_ok_total", "present_nonzero_total",
+                "fast_draws_total", "dropped_draws_total", "mesh_scoped_barriers_total",
+                "mesh_pruned_draws_total", "mesh_indexed_draws_total", "mesh_fused_draws_total")
+    previous = {}
+    for row in rows[left:right + 1]:
+        for key in counters:
+            value = integer(row, key)
+            if value is not None:
+                if key in previous and value < previous[key]:
+                    raise ValueError(f"counter reset: {key}")
+                previous[key] = value
     frames = rows[left + 1:right + 1]
     dt = (times[right] - times[left]) / 1e6
     us = [int(row["frame_us"]) for row in frames]
